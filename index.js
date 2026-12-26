@@ -4,14 +4,16 @@ const { isIPv4 } = require('net');
 
 const domain = process.env.CLOUDNS_DOMAIN;
 const token = process.env.CLOUDNS_TOKEN;
-const interval = process.env.CLOUDNS_INTERVAL || 30 * 60 * 1000;
+const interval = Number(process.env.CLOUDNS_INTERVAL ?? 30 * 60 * 1000);
 const dnsServer = process.env.CLOUDNS_DNS_SERVER || '8.8.8.8';
+const operationTimeout = 10_000;
+const maxTimerDelay = 2_147_483_647;
 
-const resolver = new Resolver();
+const resolver = new Resolver({ timeout: operationTimeout, tries: 1 });
 
 function request(url, readBody = false) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, res => {
+    const req = https.get(url, { signal: AbortSignal.timeout(operationTimeout) }, res => {
       let body = '';
       res.on('error', reject);
       res.on('end', () => resolve({ statusCode: res.statusCode, body }));
@@ -77,11 +79,20 @@ async function updateIP() {
     } else {
       console.log(`Update not needed for ${domain}`);
     }
-  } catch {
-    console.error(`${operation} failed`);
+  } catch (err) {
+    if (err?.code === 'ABORT_ERR' || err?.code === 'ETIMEOUT') {
+      console.error(`${operation} timed out`);
+    } else {
+      console.error(`${operation} failed`);
+    }
   } finally {
     console.log('UpdateIP process finished');
   }
+}
+
+async function runUpdates() {
+  await updateIP();
+  setTimeout(runUpdates, interval);
 }
 
 console.log('Daemon started');
@@ -92,6 +103,9 @@ if (!domain) {
   process.exit(1);
 } else if (!token) {
   console.error('Missing token');
+  process.exit(1);
+} else if (!Number.isInteger(interval) || interval < 1 || interval > maxTimerDelay) {
+  console.error(`CLOUDNS_INTERVAL must be an integer between 1 and ${maxTimerDelay} milliseconds`);
   process.exit(1);
 } else {
   try {
@@ -104,8 +118,5 @@ if (!domain) {
   console.log('Domain:', domain);
   console.log('Interval:', interval / 1000, 'seconds');
 
-  updateIP();
-  const task = setInterval(updateIP, interval);
-
-  process.on('exit', () => { clearInterval(task); });
+  runUpdates();
 }
