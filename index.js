@@ -1,31 +1,36 @@
 const https = require('https');
 const { Resolver } = require('dns');
+const { isIPv4 } = require('net');
 
-const domain = process.env.CLOUDNS_DOMAIN; 
+const domain = process.env.CLOUDNS_DOMAIN;
 const token = process.env.CLOUDNS_TOKEN;
 const interval = process.env.CLOUDNS_INTERVAL || 30 * 60 * 1000;
 const dnsServer = process.env.CLOUDNS_DNS_SERVER || '8.8.8.8';
 
 const resolver = new Resolver();
-resolver.setServers([dnsServer]);
 
-function callClouDNSUpdate(token) {
+function request(url, readBody = false) {
   return new Promise((resolve, reject) => {
-    https.get(`https://ipv4.cloudns.net/api/dynamicURL/?q=${token}`, res => {
-      if (res.statusCode === 200) {
-        try {
-          res.setEncoding('utf8');
-          let rawData = '';
-          res.on('data', (chunk) => { rawData += chunk; });
-          res.on('end', () => { resolve(rawData); });
-        } catch (err) {
-          reject(err);
-        }
+    const req = https.get(url, res => {
+      let body = '';
+      res.on('error', reject);
+      res.on('end', () => resolve({ statusCode: res.statusCode, body }));
+
+      if (readBody && res.statusCode === 200) {
+        res.setEncoding('utf8');
+        res.on('data', chunk => { body += chunk; });
       } else {
-        reject(res.statusCode);
+        res.resume();
       }
     });
+    req.on('error', reject);
   });
+}
+
+function callClouDNSUpdate(token) {
+  const url = new URL('https://ipv4.cloudns.net/api/dynamicURL/');
+  url.searchParams.set('q', token);
+  return request(url);
 }
 
 function getCurrentIP(domain) {
@@ -40,45 +45,43 @@ function getCurrentIP(domain) {
   });
 }
 
-function getRealIP() {
-  return new Promise((resolve, reject) => {
-    https.get('https://api.ipify.org/', res => {
-      if (res.statusCode === 200) {
-        try {
-          res.setEncoding('utf8');
-          let rawData = '';
-          res.on('data', (chunk) => { rawData += chunk; });
-          res.on('end', () => { resolve(rawData); });
-        } catch (err) {
-          reject(err);
-        }
-      } else {
-        reject(res.statusCode);
-      }
-    });
-  });
-}
-
-function updateIP() {
+async function updateIP() {
   console.log('-'.repeat(50));
   console.log('Starting UpdateIP process...');
-  getRealIP().then(realIP => {
+  let operation = 'Public IP lookup';
+  try {
+    const { statusCode, body } = await request('https://api.ipify.org/', true);
+    if (statusCode !== 200) {
+      console.error(`Public IP lookup failed (HTTP ${statusCode})`);
+      return;
+    }
+
+    const realIP = body.trim();
+    if (!isIPv4(realIP)) {
+      console.error('Public IP lookup returned an invalid IPv4 address');
+      return;
+    }
+
     console.log(`Real IP is ${realIP}`);
-    return getCurrentIP(domain).then(currentIP => {
-      console.log(`Current IP for ${domain} is ${currentIP}`);
-      if (currentIP != realIP) {
-        return callClouDNSUpdate(token).then(response => {
-          console.log(`IP ${realIP} updated successfully for ${domain}: ${response}`);
-        });
+    operation = 'DNS lookup';
+    const currentIP = await getCurrentIP(domain);
+    console.log(`Current IP for ${domain} is ${currentIP}`);
+    if (currentIP != realIP) {
+      operation = 'ClouDNS update';
+      const { statusCode } = await callClouDNSUpdate(token);
+      if (statusCode === 200) {
+        console.log(`ClouDNS update response received (HTTP ${statusCode})`);
       } else {
-        console.log(`Update no needed for ${domain}`);
+        console.error(`ClouDNS update failed (HTTP ${statusCode})`);
       }
-    });
-  }).catch(err=> {
-    console.error('Error: ', err);
-  }).finally(() => {
+    } else {
+      console.log(`Update not needed for ${domain}`);
+    }
+  } catch {
+    console.error(`${operation} failed`);
+  } finally {
     console.log('UpdateIP process finished');
-  });
+  }
 }
 
 console.log('Daemon started');
@@ -91,8 +94,14 @@ if (!domain) {
   console.error('Missing token');
   process.exit(1);
 } else {
+  try {
+    resolver.setServers([dnsServer]);
+  } catch {
+    console.error('Invalid DNS server configuration');
+    process.exit(1);
+  }
+
   console.log('Domain:', domain);
-  console.log('Token:', token);
   console.log('Interval:', interval / 1000, 'seconds');
 
   updateIP();
